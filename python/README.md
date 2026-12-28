@@ -4,7 +4,7 @@
 
 ## 启动
 
-本机运行 `python3 main.py`。容器平台选择仓库根目录的 Dockerfile，端口 8080。也可以本地执行
+本机运行 `python3 main.py`。容器平台选择仓库 python 目录作为构建上下文，选用其中的 Dockerfile，端口 8080。也可以本地执行
 
     docker build -t cyberegg .
     docker run -d --name cyberegg --restart unless-stopped -p 127.0.0.1:8080:8080 -v cyberegg-data:/data cyberegg
