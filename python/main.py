@@ -1,3 +1,4 @@
+import hmac
 import json
 import os
 import platform
@@ -19,6 +20,12 @@ def read(path):
         return Path(path).read_text(errors='replace').strip()
     except OSError:
         return ''
+
+
+def authorize(key, header):
+    if not re.fullmatch(r'[a-fA-F0-9]{8}-(?:[a-fA-F0-9]{4}-){3}[a-fA-F0-9]{12}', key or ''):
+        return 503
+    return 200 if hmac.compare_digest((header or '').encode(), ('Bearer '+key).encode()) else 401
 
 
 def detect(e):
@@ -123,8 +130,11 @@ def sample():
 
 PAGE = """<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>CyberEgg · 单机探针</title>
 <style>
+[hidden]{display:none!important}#login{width:min(92%,410px);margin:15vh auto}input,button{border:1px solid #354352;background:#0b1016;border-radius:10px;padding:12px;color:inherit;font:inherit}input{width:100%;margin:14px 0}button{cursor:pointer}form button{background:#ff914d;color:#16110e;width:100%;font-weight:bold}#message{color:#ffae7b}
 *{box-sizing:border-box}body{margin:0;background:#0b1016;color:#eef2f6;font:15px system-ui;font-variant-numeric:tabular-nums}main{max-width:1060px;margin:auto;padding:4vw 5%}header,section,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{padding-bottom:24px;border-bottom:1px solid #27303b}strong{font-size:23px;letter-spacing:-1px}i{display:inline-block;background:#ff914d;width:19px;height:24px;border-radius:60% 60% 50% 50% / 70% 70% 40% 40%;vertical-align:-3px;margin-right:9px}small,footer,time,p{font-size:13px;color:#9caabd}h1{margin:6px 0;font-size:32px}section{margin:28px 0}article{border:1px solid #26323e;background:#131c26;padding:20px;border-radius:17px;min-width:0}#cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}b{display:block;font-size:30px;margin:10px 0}svg{width:100%;height:64px;margin-top:16px;background:repeating-linear-gradient(#293441 0 1px,transparent 1px 21px)}#status{color:#58deb0}footer{margin:20px 0}p{line-height:1.8;margin:6px 0;overflow-wrap:anywhere}#upt{font-size:21px}#net{margin:14px 0}#net b{font-size:20px} @media(max-width:680px){#cards{grid-template-columns:1fr}article{padding:16px}#cards svg{float:right;width:34%;margin-top:8px}b{font-size:24px}h1{font-size:26px}}
-</style><main><header><strong><i></i>CyberEgg</strong><time id="clock"></time></header>
+</style><article id="login"><strong><i></i>CyberEgg</strong><p>单机探针 · 访问验证</p><form id="gate" method="post">
+<label for="key">访问 UUID</label><input type="password" id="key" required autocomplete="off" placeholder="输入部署时设置的 UUID">
+<button>查看监控</button><p role="alert" id="message"></p></form></article><main id="panel" hidden><header><strong><i></i>CyberEgg</strong><time id="clock"></time><button id="logout">退出</button></header>
 <section><div><small id="status">正在连接</small><h1 id="platform">单机探针</h1><small id="sys"></small></div><div><small>探针运行时间</small><div id="upt">—</div></div></section>
 <div id="cards"></div><article id="net"></article><article><small>系统信息</small><p id="info"></p><p id="scope"></p></article><footer><span id="last"></span>每 5 秒采样 · 最近 5 分钟</footer></main>
 <script>
@@ -139,10 +149,31 @@ function tick(){
  $('clock').textContent='北京时间 '+new Date(Date.now()+offset).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})
  if(start){let s=Math.floor((performance.now()-start)/1000);$('upt').textContent=Math.floor(s/86400)+' 天 '+[s/3600,s/60%60,s%60].map((x,i)=>String(Math.floor(i?x:x%24)).padStart(2,'0')).join(':')}
 }
+let token='',busy=false
+$('logout').onclick=()=>location.reload()
+$('gate').onsubmit=e=>{
+ e.preventDefault()
+ if(busy)return
+ token=$('key').value.trim()
+ $('key').value=''
+ $('message').textContent='正在验证…'
+ refresh()
+}
 async function refresh(){
+ if(!token||busy)return
+ busy=true
  try{
- const r=await fetch('/health',{cache:'no-store',signal:AbortSignal.timeout(4500)})
+ const r=await fetch('/health',{cache:'no-store',redirect:'error',headers:{Authorization:'Bearer '+token},signal:AbortSignal.timeout(4500)})
+ if(r.status===401||r.status===503){
+   token=''
+   $('panel').hidden=true
+   $('login').hidden=false
+   $('message').textContent=r.status===401?'UUID 不匹配，请重新输入':'请在部署环境中配置有效的 UUID 并重启'
+   return
+ }
  if(!r.ok)throw Error()
+ $('panel').hidden=false
+ $('login').hidden=true
  const d=await r.json();offset=d.now-Date.now();start=performance.now()-1000*d.uptime;tick()
  $('platform').textContent=d.platform;$('sys').textContent=d.system
  $('info').textContent=d.model+' · '+d.cores+' 核 · '+d.runtime+' · 启动 '+(d.starts||'—')+' 次'
@@ -155,7 +186,8 @@ async function refresh(){
  $('net').innerHTML=draw('net','网络 · 收发合计趋势','↓ '+fmt(down)+'/s　↑ '+fmt(up)+'/s','累计接收 '+fmt(rx)+'　累计发送 '+fmt(tx),'#55c5ee',down==null?null:down+up,0)
  $('status').textContent='● '+d.status;$('status').style.color=d.status==='运行正常'?'#58deb0':'#ffc16a'
  $('last').textContent='已更新 · '+$('clock').textContent.slice(-8)
- }catch{start=null;$('status').textContent='● 连接中断 · 数据已暂停';$('status').style.color='#ff816d'}
+ }catch{if($('panel').hidden){token='';$('message').textContent='连接失败，请重试'}
+ start=null;$('status').textContent='● 连接中断 · 数据已暂停';$('status').style.color='#ff816d'}finally{busy=false}
 }
 tick();setInterval(tick,1000);refresh();setInterval(refresh,5000)
 </script></html>
@@ -168,9 +200,17 @@ class Handler(BaseHTTPRequestHandler):
         if path not in ('/', '/health'):
             return self.send_error(404)
         html = path == '/'
+        if not html:
+            code = authorize(env.get('UUID'), self.headers.get('Authorization'))
+            if code != 200:
+                self.send_response(code)
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                return
         body = (PAGE if html else json.dumps(dict(state, now=int(time.time()*1000),
                                                   uptime=time.monotonic()-boot))).encode()
         self.send_response(200)
+        self.send_header('X-Frame-Options', 'DENY')
         self.send_header('Content-Type', ('text/html' if html else 'application/json')+'; charset=utf-8')
         self.send_header('Cache-Control', 'no-store')
         self.send_header('Content-Length', str(len(body)))

@@ -23,3 +23,12 @@ class ProbeTest(unittest.TestCase):
         with patch.object(main, 'previous', None):
             self.assertIsNone(main.sample()['metrics'][0][0])
             self.assertEqual(len(main.sample()['network']), 4)
+
+    def test_auth(self):
+        import uuid
+        key = str(uuid.uuid4())
+        self.assertEqual(main.authorize(None, None), 503)
+        self.assertEqual(main.authorize('bad', 'Bearer bad'), 503)
+        self.assertEqual(main.authorize(key, None), 401)
+        self.assertEqual(main.authorize(key, 'Bearer '+str(uuid.uuid4())), 401)
+        self.assertEqual(main.authorize(key, 'Bearer '+key), 200)

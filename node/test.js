@@ -17,3 +17,12 @@ test('two samples with partial metrics allowed', () => {
   assert.ok(data.cores>0)
   assert.doesNotThrow(()=>JSON.stringify(data))
 })
+test('require configured UUID and matching bearer', () => {
+  const key=require('node:crypto').randomUUID()
+  const {authorize}=require('./main')
+  assert.equal(authorize(null,null),503)
+  assert.equal(authorize('bad','Bearer bad'),503)
+  assert.equal(authorize(key,undefined),401)
+  assert.equal(authorize(key,'Bearer '+require('node:crypto').randomUUID()),401)
+  assert.equal(authorize(key,'Bearer '+key),200)
+})
