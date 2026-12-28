@@ -56,21 +56,31 @@ def init(db):
             db.execute("INSERT INTO counter VALUES(1)")
         status["starts"] = db.execute("SELECT n FROM counter").fetchone()[0]
 
+        status.update(recent=latest(db), matches=db.execute("SELECT count(*) FROM posts").fetchone()[0])
+
 def scan(db):
     ok = 0
+    sources = []
     for feed in FEEDS:
         try:
-            for url, title in entries(request(feed), feed):
+            found = list(entries(request(feed), feed))
+            for url, title in found:
                 with db:
                     added = db.execute("INSERT OR IGNORE INTO posts VALUES(?,?,?)",
                                        (url, title, int(not (TOKEN and CHAT)))).rowcount
                 if added:
                     logging.info("%s %s", title, url)
             ok += 1
+            sources.append((urlsplit(feed).hostname or "RSS", True, f"成功 · 匹配 {len(found)} 条"))
         except Exception as exc:
+            error = f"HTTP {exc.code}" if hasattr(exc, "code") else type(exc).__name__
+            sources.append((urlsplit(feed).hostname or "RSS", False, "失败 · "+error))
             logging.warning("Feed %s: %s", urlsplit(feed).hostname, type(exc).__name__)
-    status.update(ok=ok, matches=db.execute("SELECT count(*) FROM posts").fetchone()[0],
-                  last_scan=time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime()))
+    now = time.time()
+    status.update(sources=sources, recent=latest(db),
+                  beijing=time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now+28800)),
+                  ok=ok, matches=db.execute("SELECT count(*) FROM posts").fetchone()[0],
+                  last_scan=time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(now)))
     if TOKEN and CHAT:
         for url, title in db.execute("SELECT url,title FROM posts WHERE sent=0 ORDER BY rowid LIMIT 10").fetchall():
             try:
@@ -92,23 +102,61 @@ def worker():
             scan(db)
             time.sleep(INTERVAL)
 
+def duration(seconds):
+    days, rest = divmod(seconds, 86400)
+    hours, rest = divmod(rest, 3600)
+    minutes, seconds = divmod(rest, 60)
+    return (f"{days}天 " if days else "") + f"{hours:02}时 {minutes:02}分 {seconds:02}秒"
+
+def latest(db):
+    rows = db.execute("SELECT url,title FROM posts ORDER BY rowid DESC LIMIT 30")
+    return [(u,t) for u,t in rows if re.match(r"^https?://", u, re.I)]
+
+def panel(info):
+    esc = html.escape
+    sources = ""
+    for name, passed, result in info.get("sources", []):
+        color = "green" if passed else "red"
+        sources += f'<li><b>{esc(name)}</b><span class="{color}">{esc(result)}</span></li>'
+    links = "".join(f'<li><a href="{esc(url)}" target="_blank" rel="noopener noreferrer">{esc(title)} ↗</a></li>'
+                    for url,title in info.get("recent", []))
+    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="referrer" content="no-referrer"><title>CyberEgg · 资源巡检</title>
+<style>
+*{{box-sizing:border-box}}body{{background:#10131a;color:#f5f6fa;font:16px/1.6 system-ui;margin:0}}
+main{{margin:auto;max-width:820px;padding:28px 18px}}h1{{color:#ffa554;font-size:28px;margin:0}}
+p,small{{color:#bbc4d3}}p{{font-size:14px;margin:6px 0 22px}}h2{{font-size:18px;margin:26px 0 10px}}
+section{{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}}
+article,ul,header{{background:#1c222e;border:1px solid #303847;border-radius:14px}}
+article,header{{padding:14px}}header{{margin-bottom:10px}}strong{{font-size:22px;display:block}}
+ul{{list-style:none;margin:0;padding:0 15px}}li{{padding:13px 0;overflow-wrap:anywhere;display:flex;justify-content:space-between;gap:10px}}
+li+li{{border-top:1px solid #323a49}}span{{text-align:right}}.green{{color:#75dfb6}}.red{{color:#ff9990}}
+a{{color:#f3f5fc;text-decoration:none;display:block;width:100%}}a:hover,a:focus{{color:#ffae62;text-decoration:underline}}
+@media(max-width:420px){{article{{padding:10px}}small{{font-size:12px}}}}
+</style><main><h1>CyberEgg · 资源巡检</h1>
+<p>最近巡检 · 北京时间 {info.get('beijing','等待首次巡检')}</p>
+<header><small>本次运行时长</small><strong>{duration(info['uptime_seconds'])}</strong></header>
+<section><article><small>累计启动</small><strong>{info['starts']}</strong></article>
+<article><small>成功源数</small><strong>{info['ok']}/{info['feeds']}</strong></article>
+<article><small>累计匹配</small><strong>{info['matches']}</strong></article></section>
+<h2>订阅源状态</h2><ul>{sources or '<li>正在巡检…</li>'}</ul>
+<h2>最近收录 · {len(info.get('recent', []))} 条</h2><ul>{links or '<li>暂无匹配资源</li>'}</ul>
+<p>最多显示 30 条 · 刷新查看最新状态</p></main></html>""".encode()
+
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         info = dict(status, uptime_seconds=int(time.monotonic()-START))
         if self.path == "/health":
-            body = json.dumps(info).encode()
+            body = json.dumps({k: info[k] for k in ("starts","feeds","ok","matches","last_scan","uptime_seconds")}).encode()
             mime = "application/json"
         elif self.path == "/":
-            body = f"""<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width">
-<title>CyberEgg</title><style>body{{background:#141820;color:#fafafa;font:18px/1.8 system-ui;
-max-width:580px;margin:10vh auto;padding:24px}}h1{{color:#ff963e}}</style>
-<h1>CyberEgg · 资源巡检</h1>运行 {info['uptime_seconds']} 秒 · 累计启动 {info['starts']} 次
-<p>订阅源成功 {info['ok']} / {info['feeds']}　累计匹配 {info['matches']} 条</p>
-最近巡检　{info['last_scan'] or '等待首次巡检'}""".encode()
+            body = panel(info)
             mime = "text/html"
         else:
             return self.send_error(404)
         self.send_response(200)
+        self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Type", mime+"; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
