@@ -1,3 +1,16 @@
+# ==================== 配置区 ====================
+# 同名环境变量优先；面板无法设置环境变量时，直接改这里的值。
+CONFIG = dict(
+    UUID='',            # 访问凭据，标准 UUID，网页登录和 /health 使用
+    PORT=8080,          # 监听端口，PORT、SERVER_PORT 都未设置时使用
+    PLATFORM='',        # 平台显示名，留空自动识别
+    DATA_DIR='data',    # 启动计数存放目录
+    WEB_ENABLED=True,   # False 关闭网页，只输出监控日志
+    THRESHOLD=90,       # CPU、内存、磁盘告警阈值（%）
+    ALERT_URL='',       # 告警时 GET 访问的地址（如 CF Worker），留空不告警
+    ALERT_INTERVAL=30,  # 告警持续时的重复提醒间隔（分钟）
+)
+# ================================================
 import hmac
 import json
 import os
@@ -6,10 +19,16 @@ import re
 import shutil
 import threading
 import time
+import urllib.parse
+import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 env = os.environ
+
+
+def conf(key):
+    return env.get(key) or CONFIG[key]
 boot = time.monotonic()
 starts = None
 previous = None
@@ -29,8 +48,8 @@ def authorize(key, header):
 
 
 def detect(e):
-    if e.get('PLATFORM'):
-        return e['PLATFORM']
+    if e.get('PLATFORM') or CONFIG['PLATFORM']:
+        return e.get('PLATFORM') or CONFIG['PLATFORM']
     names = dict(KATABUMP='KataBump', DEPLOYVERA='DeployVera', RAILWAY='Railway',
                  RENDER='Render', FLY='Fly.io', K_SERVICE='Cloud Run', DYNO='Heroku')
     for key, name in names.items():
@@ -40,11 +59,11 @@ def detect(e):
 
 
 def port(e):
-    return int(e.get('PORT') or e.get('SERVER_PORT') or 8080)
+    return int(e.get('PORT') or e.get('SERVER_PORT') or CONFIG['PORT'])
 
 
 def count():
-    path = Path(env.get('DATA_DIR') or 'data') / 'probe.starts'
+    path = Path(conf('DATA_DIR')) / 'probe.starts'
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         n = int(read(path) or 0) + 1
@@ -117,15 +136,44 @@ def sample():
                      for x, y in zip(net, old)]
     previous = u, t, net, now
     metrics = [[value, None], [used, maximum], [busy, size]]
+    limit = float(conf('THRESHOLD'))/100
     warnings = [k+'偏高' for k, (v, m) in zip(['CPU ', '内存', '磁盘'], metrics)
-                if v is not None and v >= (m or 100)*.9]
+                if v is not None and v >= (m or 100)*limit]
     model = re.search(r'model name\s*:\s*(.+)', read('/proc/cpuinfo'))
-    return dict(platform=detect(env), starts=starts, metrics=metrics, network=net+rates,
+    return dict(platform=detect(env), starts=starts, alerts=warnings, metrics=metrics, network=net+rates,
                 system=f'{platform.system()} {platform.release()} / {platform.machine()}',
                 runtime='Python '+platform.python_version(), cores=round(cores, 3),
                 model=model[1] if model else platform.machine(), cpuScope=scope,
                 scope=f'CPU 按{scope}统计，内存按{mem}统计',
                 status=' · '.join(warnings) or ('采样中' if value is None else '运行正常'))
+
+
+alerted, alerted_at = '', 0.0
+
+
+def send(url):
+    try:
+        with urllib.request.urlopen(url, timeout=10) as r:
+            r.read(1024)
+    except Exception as e:
+        print('告警发送失败:', getattr(e, 'code', None) or type(e).__name__, flush=True)
+
+
+def notify(s, now=None):
+    """出现新告警时 GET 访问 ALERT_URL，附带 title 和 msg 参数；同一告警按 ALERT_INTERVAL 重复提醒。"""
+    global alerted, alerted_at
+    now = time.monotonic() if now is None else now
+    text, url = ' · '.join(s['alerts']), conf('ALERT_URL')
+    if not text:
+        alerted = ''
+        return False
+    if not url or text == alerted and now-alerted_at < float(conf('ALERT_INTERVAL'))*60:
+        return False
+    alerted, alerted_at = text, now
+    query = urllib.parse.urlencode(dict(title='CyberEgg 告警 · '+s['platform'], msg=text))
+    target = url + ('&' if urllib.parse.urlsplit(url).query else '?') + query
+    threading.Thread(target=send, args=(target,), daemon=True).start()
+    return True
 
 
 PAGE = """<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>CyberEgg · 单机探针</title>
@@ -201,7 +249,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_error(404)
         html = path == '/'
         if not html:
-            code = authorize(env.get('UUID'), self.headers.get('Authorization'))
+            code = authorize(conf('UUID'), self.headers.get('Authorization'))
             if code != 200:
                 self.send_response(code)
                 self.send_header('Cache-Control', 'no-store')
@@ -224,7 +272,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == '__main__':
     starts = count()
     state = sample()
-    web = env.get('WEB_ENABLED') not in ('0', 'false')
+    web = str(conf('WEB_ENABLED')).lower() not in ('0', 'false')
     if web:
         server = ThreadingHTTPServer(('0.0.0.0', port(env)), Handler)
         threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -232,5 +280,6 @@ if __name__ == '__main__':
     while True:
         time.sleep(5)
         state = sample()
+        notify(state)
         if not web:
             print(json.dumps(state, ensure_ascii=False), flush=True)

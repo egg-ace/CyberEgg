@@ -37,6 +37,18 @@ docker run --rm -e UUID -p 127.0.0.1:8080:8080 cyberegg
 - `PLATFORM` 可手动指定平台名称，如 KataBump。通用容器环境可能无法自动区分服务商。
 - `DATA_DIR` 指定启动计数存放目录，默认 data，镜像内为 /data。跨部署保留计数需要持久卷。
 - `WEB_ENABLED=false` 关闭网页，仅输出监控日志。此模式无需 UUID，请限制日志访问。
+- 所有配置项集中在入口文件最开头的配置区。同名环境变量优先，面板无法设置环境变量时可直接修改配置区。如果把 UUID 写进文件，不要提交到 Git。
+- `THRESHOLD` 设置告警阈值，默认 90（%）。
+
+## 告警
+
+设置 `ALERT_URL` 后，CPU、内存或磁盘超过阈值时，探针会 GET 访问这个地址，例如一个负责发邮件的 Cloudflare Worker。请求附带两个查询参数：`title` 为 `CyberEgg 告警 · 平台名`，`msg` 为告警内容，如 `CPU 偏高 · 内存偏高`。地址里原有的参数会保留，可以用来放 Worker 的校验密钥。
+
+```
+https://alert.example.workers.dev/?key=你的密钥&title=CyberEgg+告警+·+KataBump&msg=内存偏高
+```
+
+告警内容变化时立即发送。同一告警持续时，每隔 `ALERT_INTERVAL` 分钟（默认 30）重复一次。全部恢复后状态清零，下次超标会重新发送。发送失败只在日志里记录，不重试。
 
 ## 接口与故障排查
 
