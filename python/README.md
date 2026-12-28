@@ -1,21 +1,11 @@
-# CyberEgg
+# CyberEgg · Python 单机探针
 
-用 Python 3.11+ 监控免费开发资源，无第三方依赖。默认每轮结束后等待 20 分钟，检查 NodeSeek、Linux.do、V2EX 的 RSS/Atom 标题。首次扫描也处理源内已有条目。命中关键词后按链接去重，输出到日志，可推送 Telegram。订阅源可能受限，状态页显示上一轮成功数。
+推荐 Python 3.12，执行 `python3 main.py`。测试命令为 `python3 -m unittest`。
 
-## 启动
+仅用标准库，无需数据库或主控。建议 Linux。单文件上传时保留入口文件名并重启，Docker 构建上下文选当前目录。旧版订阅及通知配置不再使用，旧数据库不会被删除。
 
-本机运行 `python3 main.py`。容器平台选择仓库 python 目录作为构建上下文，选用其中的 Dockerfile，端口 8080。也可以本地执行
-
-    docker build -t cyberegg .
-    docker run -d --name cyberegg --restart unless-stopped -p 127.0.0.1:8080:8080 -v cyberegg-data:/data cyberegg
-
-打开 http://localhost:8080/ 查看运行时长、启动次数和巡检统计。/health 返回 JSON，HTTP 200 只表示 Web 服务可响应，检查 last_scan 和 ok 判断采集状态。页面无认证，只展示统计。日志用 docker logs cyberegg 查看。
-
-## 环境变量
-
-- PORT 默认 8080，INTERVAL_SECONDS 默认 1200，最低 60。
-- FEEDS 用空格分隔的公开 HTTPS 订阅地址，设置后替换默认列表。修改 main.py 中 DEALS 和 TECH 调整筛选，两组都需匹配。
-- DATA_DIR 默认 data，镜像内为 /data。挂载可写持久卷给 UID 10001 以保留去重和计数。同一数据库只运行一个副本。
-- TELEGRAM_BOT_TOKEN 与 TELEGRAM_CHAT_ID 同时设置才推送。先给机器人发 /start，使用平台密钥设置，勿提交凭据。每轮最多 10 条，失败下轮重试。此前未配置时记录的条目不会补发。
-
-单元测试用 python3 -m unittest。平台休眠或回收会中断巡检，本程序不模拟负载，也不保证避免回收。
+- 访问 http://localhost:8080/ 或平台分配的地址。端口按 PORT、SERVER_PORT、8080 顺序选择。监听所有网卡，面板和 /health JSON 均无鉴权。建议限制访问或在反向代理启用认证。
+- PLATFORM 可指定显示名。自动识别依赖环境变量，通用面板无法可靠判断服务商。没有入站端口时设 WEB_ENABLED=false，指标输出到日志。
+- DATA_DIR 默认 data，镜像内 /data。可写时记录启动次数，需持久卷才能跨重建保留。趋势只保留浏览器本次打开的最近 60 个样本。
+- 每 5 秒采样，CPU、内存或磁盘达到 90% 会提示。首次采样暂无速率。页面离线只表示浏览器无法访问探针。进程停止或平台休眠时不会采集。
+- 优先读取常见 Linux cgroup 路径中的 CPU 限额、用量与内存上限。没有可用限额时可能展示系统信息。磁盘为工作目录文件系统，网速按非回环网卡合计，累计值来自系统计数器。不能据此推断套餐剩余流量或磁盘配额。

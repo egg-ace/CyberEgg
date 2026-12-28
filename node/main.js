@@ -1,169 +1,114 @@
-// CyberEgg | Node.js 24+ | node main.js | WEB_ENABLED=false for workers
-'use strict';
-const http = require('node:http');
-const { DatabaseSync } = require('node:sqlite');
-const fs = require('node:fs');
-const path = require('node:path');
-const { setTimeout: delay } = require('node:timers/promises');
-const env = process.env;
-const feeds = (env.FEEDS || 'https://rss.nodeseek.com/ https://linux.do/latest.rss https://www.v2ex.com/index.xml').trim().split(/\s+/);
-const token = env.TELEGRAM_BOT_TOKEN, chat = env.TELEGRAM_CHAT_ID;
-const interval = Math.min(86400, Math.max(60, Number(env.INTERVAL_SECONDS) || 1200));
-const deals = /免费|白嫖|补货|重开|恢复注册|开放注册|取消绑卡|免绑卡|不绑卡|限免|赠送|free|restock|reopen|no credit card|back in stock/i;
-const tech = /vps|服务器|主机|云电脑|容器|云桌面|域名|docker|token|api|数据库|对象存储|hosting|domain|cloud|server|container|gpu|算力|小鸡/i;
-const state = { starts: 0, feeds: feeds.length, ok: 0, matches: 0, last_scan: null };
-let sources = [], recent = [], beijing = '等待首次巡检';
-
-function escapeHTML(s) {
-  return s.replace(/[&<>"]/g, c => ({'&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;'}[c]));
-}
-function decode(s) {
-  return s.replace(/&(amp|apos|lt|gt|quot|#\d+|#x[\da-f]+);/gi, (m,k) => {
-    if (k[0] !== '#') return {amp:'&',apos:"'",lt:'<',gt:'>',quot:'"'}[k] || m;
-    const n = Number(k.slice(1).replace(/^x/i,'0x'));
-    return n <= 0x10ffff ? String.fromCodePoint(n) : m;
-  });
-}
-// Extract common RSS 2.0 and Atom fields without resolving XML entities.
-function entries(xml, base) {
-  xml = xml.replace(/<!--[\s\S]*?-->/g,'');
-  if (!/<(?:[\w.-]+:)?(?:rss|feed|RDF)\b/i.test(xml)) throw Error('InvalidFeed');
-  const hits = [];
-  for (const block of xml.split(/<(?:[\w.-]+:)?(?:item|entry)\b[^>]*>/i).slice(1)) {
-    const part = block.split(/<\/(?:[\w.-]+:)?(?:item|entry)>/i,1)[0];
-    const raw = part.match(/<(?:\w+:)?title\b[^>]*>([\s\S]*?)<\/(?:\w+:)?title>/i)?.[1] || '';
-    const title = decode(raw.replace(/<!\[CDATA\[([\s\S]*?)\]\]>/g,'$1').replace(/<[^>]+>/g,'')).replace(/\s+/g,' ').trim().slice(0,300);
-    if (!deals.test(title) || !tech.test(title)) continue;
-    for (const m of part.matchAll(/<(?:\w+:)?link\b([^>]*)>([^<]*)/gi)) {
-      const rel = m[1].match(/\brel\s*=\s*["']([^"']+)/i)?.[1];
-      if (rel && rel !== 'alternate') continue;
-      const link = m[1].match(/\bhref\s*=\s*["']([^"']+)/i)?.[1] || m[2].trim();
-      if (!link) continue;
-      try {
-        const u = new URL(decode(link),base);
-        u.hash = '';
-        if (!/^https?:$/.test(u.protocol) || u.username || u.password || u.href.length > 1800) continue;
-        hits.push([u.href,title]);
-        break;
-      } catch { continue; }
-    }
+'use strict'
+const fs=require('node:fs'), os=require('node:os'), http=require('node:http')
+const env=process.env
+function read(path){try{return fs.readFileSync(path,'utf8').trim()}catch{return ''}}
+function platform(e){
+  if(e.PLATFORM)return e.PLATFORM
+  for(const [key,name] of Object.entries({KATABUMP:'KataBump',DEPLOYVERA:'DeployVera',RAILWAY:'Railway',RENDER:'Render',FLY:'Fly.io',K_SERVICE:'Cloud Run',DYNO:'Heroku'})){
+    if(Object.keys(e).some(k=>k===key||k.startsWith(key+'_')))return name
   }
-  return hits;
+  return e.P_SERVER_UUID||e.P_SERVER_LOCATION?'Pterodactyl 容器':'未知平台'
 }
-async function get(url, payload) {
-  if (new URL(url).protocol !== 'https:') throw Error('HTTPS only');
-  const opts = {signal: AbortSignal.timeout(15000), headers:{'User-Agent':'CyberEgg/1.0'}};
-  if (payload) Object.assign(opts,{method:'POST',redirect:'error',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
-  const res = await fetch(url,opts);
-  if (!res.ok) { await res.body?.cancel(); throw Error('HTTP '+res.status); }
-  let size=0; const parts=[];
-  for await (const b of res.body) {
-    if ((size+=b.length)>4000000) throw Error('TooLarge');
-    parts.push(b);
+function port(e){return Number(e.PORT||e.SERVER_PORT||8080)}
+function count(){
+  const dir=env.DATA_DIR||'data', file=dir+'/probe.starts'
+  try{fs.mkdirSync(dir,{recursive:true});const n=(Number(read(file))||0)+1;fs.writeFileSync(file,String(n));return n}catch{return null}
+}
+const cg=p=>read('/sys/fs/cgroup/'+p)
+const nums=s=>s?s.split(/\s+/).map(Number):[]
+function cpu(){
+  let [quota,period]=nums(cg('cpu.max'))
+  if(!period){quota=+cg('cpu/cpu.cfs_quota_us');period=+cg('cpu/cpu.cfs_period_us')}
+  let cores=os.availableParallelism()
+  if(quota>0&&period>0)cores=Math.min(cores,quota/period)
+  const use=cg('cpu.stat').match(/usage_usec (\d+)/)?.[1], old=cg('cpuacct/cpuacct.usage')
+  if(use||old)return [use?use/1e6:old/1e9,performance.now()/1000*cores,cores,'容器']
+  const data=nums(read('/proc/stat').split('\n')[0].replace(/^cpu\s+/,'' )).slice(0,8)
+  const total=data.reduce((a,b)=>a+b,0)
+  return [total-data[3]-(data[4]||0),total,os.cpus().length,'系统']
+}
+function memory(){
+  const limit=Number(cg('memory.max')||cg('memory/memory.limit_in_bytes'))
+  const used=cg('memory.current')||cg('memory/memory.usage_in_bytes')
+  if(limit>0&&limit<=os.totalmem()&&used)return [+used,limit,'容器（含缓存）']
+  const free=Number(read('/proc/meminfo').match(/MemAvailable:\s+(\d+)/)?.[1])*1024||os.freemem()
+  return [os.totalmem()-free,os.totalmem(),'系统']
+}
+function disk(){
+  try{const s=fs.statfsSync('.');return [(s.blocks-s.bfree)*s.bsize,s.blocks*s.bsize]}catch{return [null,null]}
+}
+function network(){
+  let rx=0,tx=0,ok=false
+  for(const line of read('/proc/net/dev').split('\n').slice(2)){
+    const [name,data]=line.split(':')
+    if(name.trim()==='lo'||!data)continue
+    const a=nums(data.trim());rx+=a[0];tx+=a[8];ok=true
   }
-  return Buffer.concat(parts).toString();
+  return ok?[rx,tx]:[null,null]
 }
-function refresh(db) {
-  state.matches=db.prepare('SELECT count(*) AS n FROM posts').get().n;
-  recent=db.prepare('SELECT title,url FROM posts ORDER BY rowid DESC LIMIT 30').all();
+let prev,starts
+function sample(){
+  const [u,t,c,scope]=cpu(), [used,max,mem]=memory(), [a,b]=disk(), [rx,tx]=network(), now=performance.now()/1000
+  const value=prev&&t>prev.t&&u>=prev.u?Math.min(100,100*(u-prev.u)/(t-prev.t)):null
+  const rate=(x,y)=>x!=null&&y!=null&&x>=y&&now>prev.now?Math.round((x-y)/(now-prev.now)):null
+  const speeds=[rx,tx,rate(rx,prev?.rx),rate(tx,prev?.tx)]
+  prev={u,t,rx,tx,now}
+  const alerts=[value>=90&&'CPU 偏高',used>=max*.9&&'内存偏高',b&&a>=b*.9&&'磁盘偏高'].filter(Boolean)
+  return {now:Date.now(),uptime:process.uptime(),starts,platform:platform(env),system:os.type()+' '+os.release()+' / '+os.arch(),
+    model:os.cpus()[0]?.model||'未知 CPU',runtime:'Node '+process.version,cores:+c.toFixed(3),cpuScope:scope,
+    scope:'CPU 按'+scope+'统计，内存按'+mem+'统计',metrics:[[value,null],[used,max],[a,b]],network:speeds,
+    status:alerts.join(' · ')||(value==null?'采样中':'运行正常')}
 }
-function init(file) {
-  const db=new DatabaseSync(file);
-  db.exec('CREATE TABLE IF NOT EXISTS posts(url TEXT PRIMARY KEY,title TEXT,sent INTEGER); CREATE TABLE IF NOT EXISTS counter(n INTEGER); INSERT INTO counter SELECT 0 WHERE NOT EXISTS(SELECT 1 FROM counter); UPDATE counter SET n=n+1;');
-  state.starts=db.prepare('SELECT n FROM counter').get().n;
-  refresh(db);
-  return db;
-}
-async function scan(db, request=get) {
-  const results=[];
-  const add=db.prepare('INSERT OR IGNORE INTO posts VALUES(?,?,?)');
-  for(const feed of feeds) {
-    let name='RSS';
-    try {
-      name=new URL(feed).hostname;
-      const hits=entries(await request(feed),feed);
-      for(const [url,title] of hits) {
-        if (add.run(url,title,token && chat ? 0 : 1).changes) console.log(title,url);
-      }
-      results.push([name,true,'成功 · 匹配 '+hits.length+' 条']);
-    } catch(e) {
-      const reason=/^(HTTP \d+|TooLarge|InvalidFeed)$/.test(e.message)?e.message:e.name;
-      console.warn(name,reason);
-      results.push([name,false,'失败 · '+reason]);
-    }
-  }
-  sources=results;
-  state.ok=results.filter(r=>r[1]).length;
-  const now=Date.now();
-  const fmt=t=>new Date(t).toISOString().slice(0,19).replace('T',' ');
-  state.last_scan=fmt(now)+' UTC';
-  beijing=fmt(now+28800000);
-  refresh(db);
-  console.log(beijing,'北京时间',state.ok+'/'+state.feeds,'累计匹配',state.matches);
-  if (!token || !chat) return;
-  for(const {url,title} of db.prepare('SELECT url,title FROM posts WHERE sent=0 ORDER BY rowid LIMIT 10').all()) {
-    try {
-      const response=await request('https://api.telegram.org/bot'+token+'/sendMessage',{chat_id:chat,text:title+'\n'+url,disable_web_page_preview:true});
-      if (!JSON.parse(response).ok) break;
-      db.prepare('UPDATE posts SET sent=1 WHERE url=?').run(url);
-      await delay(1000);
-    } catch { console.warn('Telegram 发送失败，下轮重试'); break; }
-  }
-}
-function duration(t) {
-  const days=Math.floor(t/86400);
-  return (days?days+'天 ':'')+Math.floor(t/3600)%24+'时 '+Math.floor(t/60)%60+'分 '+t%60+'秒';
-}
-function panel(t) {
-  const rows=sources.map(([name,ok,msg])=>'<li>'+escapeHTML(name)+'<span class="'+(ok?'green':'red')+'">'+escapeHTML(msg)+'</span></li>').join('');
-  const links=recent.filter(r=>/^https?:\/\//i.test(r.url)).map(r=>'<li><a target="_blank" rel="noopener noreferrer" href="'+escapeHTML(r.url)+'">'+escapeHTML(r.title)+' ↗</a></li>').join('');
-  return `<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="no-referrer"><title>CyberEgg · 资源巡检</title>
+const page=`<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>CyberEgg · 单机探针</title>
 <style>
-*{box-sizing:border-box}body{background:#10131a;color:#f5f6fa;font:16px/1.6 system-ui;margin:0}
-main{margin:auto;max-width:820px;padding:28px 18px}h1{color:#ffa554;font-size:28px;margin:0}
-p,small{color:#bbc4d3}p{font-size:14px;margin:6px 0 22px}h2{font-size:18px;margin:26px 0 10px}
-section{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}
-article,ul,header{background:#1c222e;border:1px solid #303847;border-radius:14px}
-article,header{padding:14px}header{margin-bottom:10px}strong{font-size:22px;display:block}
-ul{list-style:none;margin:0;padding:0 15px}li{padding:13px 0;overflow-wrap:anywhere;display:flex;justify-content:space-between;gap:10px}
-li+li{border-top:1px solid #323a49}span{text-align:right}.green{color:#75dfb6}.red{color:#ff9990}
-a{color:#f3f5fc;text-decoration:none;display:block;width:100%}a:hover,a:focus{color:#ffae62;text-decoration:underline}
-@media(max-width:420px){article{padding:10px}small{font-size:12px}}
-</style><main><h1>CyberEgg · 资源巡检</h1>
-<p>最近巡检 · 北京时间 ${beijing}</p>
-<header><small>本次运行时长</small><strong>${duration(t)}</strong></header>
-<section><article><small>累计启动</small><strong>${state.starts}</strong></article>
-<article><small>成功源数</small><strong>${state.ok}/${state.feeds}</strong></article>
-<article><small>累计匹配</small><strong>${state.matches}</strong></article></section>
-<h2>订阅源状态</h2><ul>${rows || '<li>正在巡检…</li>'}</ul>
-<h2>最近收录 · ${recent.length} 条</h2><ul>${links || '<li>暂无匹配资源</li>'}</ul>
-<p>最多显示 30 条 · 刷新查看最新状态</p></main></html>`;
+*{box-sizing:border-box}body{margin:0;background:#0b1016;color:#eef2f6;font:15px system-ui;font-variant-numeric:tabular-nums}main{max-width:1060px;margin:auto;padding:4vw 5%}header,section,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{padding-bottom:24px;border-bottom:1px solid #27303b}strong{font-size:23px;letter-spacing:-1px}i{display:inline-block;background:#ff914d;width:19px;height:24px;border-radius:60% 60% 50% 50% / 70% 70% 40% 40%;vertical-align:-3px;margin-right:9px}small,footer,time,p{font-size:13px;color:#9caabd}h1{margin:6px 0;font-size:32px}section{margin:28px 0}article{border:1px solid #26323e;background:#131c26;padding:20px;border-radius:17px;min-width:0}#cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}b{display:block;font-size:30px;margin:10px 0}svg{width:100%;height:64px;margin-top:16px;background:repeating-linear-gradient(#293441 0 1px,transparent 1px 21px)}#status{color:#58deb0}footer{margin:20px 0}p{line-height:1.8;margin:6px 0;overflow-wrap:anywhere}#upt{font-size:21px}#net{margin:14px 0}#net b{font-size:20px} @media(max-width:680px){#cards{grid-template-columns:1fr}article{padding:16px}#cards svg{float:right;width:34%;margin-top:8px}b{font-size:24px}h1{font-size:26px}}
+</style><main><header><strong><i></i>CyberEgg</strong><time id="clock"></time></header>
+<section><div><small id="status">正在连接</small><h1 id="platform">单机探针</h1><small id="sys"></small></div><div><small>探针运行时间</small><div id="upt">—</div></div></section>
+<div id="cards"></div><article id="net"></article><article><small>系统信息</small><p id="info"></p><p id="scope"></p></article><footer><span id="last"></span>每 5 秒采样 · 最近 5 分钟</footer></main>
+<script>
+const $=id=>document.getElementById(id),hist={},fmt=n=>n==null?'—':n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KiB':n<1073741824?(n/1048576).toFixed(1)+' MiB':(n/1073741824).toFixed(2)+' GiB'
+function draw(id,title,value,detail,color,n,scale=100){
+ const h=hist[id]??=[];h.push(n);if(h.length>60)h.shift()
+ const top=scale||Math.max(1,...h),path=h.map((v,i)=>v==null?'':((i&&h[i-1]!=null)?'L':'M')+(60-h.length+i)*5+','+(62-60*Math.min(1,v/top))).join(' ')
+ return '<svg viewBox="0 0 300 64" preserveAspectRatio="none"><path fill="none" stroke="'+color+'" stroke-width="2.5" vector-effect="non-scaling-stroke" d="'+path+'"/></svg><small>'+title+'</small><b>'+value+'</b><small>'+detail+'</small>'
 }
-function handle(req,res) {
-  const t=Math.floor(process.uptime());
-  const route=req.url.split('?')[0];
-  res.setHeader('Cache-Control','no-store');
-  res.setHeader('Content-Type',route==='/health'?'application/json':'text/html; charset=utf-8');
-  if (route==='/health') res.end(JSON.stringify({...state,uptime_seconds:t}));
-  else if (route==='/') res.end(panel(t));
-  else {res.statusCode=404;res.end('Not found');}
+let start,offset=0
+function tick(){
+ $('clock').textContent='北京时间 '+new Date(Date.now()+offset).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})
+ if(start){let s=Math.floor((performance.now()-start)/1000);$('upt').textContent=Math.floor(s/86400)+' 天 '+[s/3600,s/60%60,s%60].map((x,i)=>String(Math.floor(i?x:x%24)).padStart(2,'0')).join(':')}
 }
-async function main() {
-  if (!!token!==!!chat) throw Error('Set both Telegram variables or neither');
-  const dir=env.DATA_DIR||'data';
-  fs.mkdirSync(dir,{recursive:true});
-  const db=init(path.join(dir,'watch.db'));
-  if (env.RUN_ONCE!=='1' && !/^(false|0|off|no)$/i.test(env.WEB_ENABLED||'')) {
-    http.createServer(handle).listen(Number(env.PORT||8080),'0.0.0.0');
-  }
-  do {
-    await scan(db);
-    if (env.RUN_ONCE==='1') break;
-    await delay(interval*1000);
-  } while(true);
-  db.close();
+async function refresh(){
+ try{
+ const r=await fetch('/health',{cache:'no-store',signal:AbortSignal.timeout(4500)})
+ if(!r.ok)throw Error()
+ const d=await r.json();offset=d.now-Date.now();start=performance.now()-1000*d.uptime;tick()
+ $('platform').textContent=d.platform;$('sys').textContent=d.system
+ $('info').textContent=d.model+' · '+d.cores+' 核 · '+d.runtime+' · 启动 '+(d.starts||'—')+' 次'
+ $('scope').textContent=d.scope+'。磁盘为工作目录所在文件系统，网络为当前网络命名空间（可能含宿主机数据）。'
+ $('cards').innerHTML=['CPU','内存','磁盘'].map((k,i)=>{
+ let [v,t]=d.metrics[i],n=i?(t?v/t*100:null):v
+ return '<article>'+draw(k,k,n==null?'—':n.toFixed(1)+'%',i?fmt(v)+' / '+fmt(t):d.cores+' 核 · '+d.cpuScope,['#ff934d','#51d7b0','#8eabff'][i],n)+'</article>'
+ }).join('')
+ let [rx,tx,down,up]=d.network
+ $('net').innerHTML=draw('net','网络 · 收发合计趋势','↓ '+fmt(down)+'/s　↑ '+fmt(up)+'/s','累计接收 '+fmt(rx)+'　累计发送 '+fmt(tx),'#55c5ee',down==null?null:down+up,0)
+ $('status').textContent='● '+d.status;$('status').style.color=d.status==='运行正常'?'#58deb0':'#ffc16a'
+ $('last').textContent='已更新 · '+$('clock').textContent.slice(-8)
+ }catch{start=null;$('status').textContent='● 连接中断 · 数据已暂停';$('status').style.color='#ff816d'}
 }
-if (require.main===module) main().catch(e=>{console.error(e.message);process.exit(1);});
-module.exports={entries,init,scan,handle,duration,panel};
+tick();setInterval(tick,1000);refresh();setInterval(refresh,5000)
+</script></html>
+`
+if(require.main===module){
+  starts=count()
+  let state=sample()
+  const web=!['0','false'].includes(env.WEB_ENABLED)
+  setInterval(()=>{state=sample();if(!web)console.log(JSON.stringify(state))},5000)
+  if(web)http.createServer((req,res)=>{
+    const url=req.url.split('?')[0]
+    if(!['/','/health'].includes(url)){res.writeHead(404);return res.end()}
+    res.setHeader('Cache-Control','no-store')
+    res.setHeader('Content-Type',(url==='/'?'text/html':'application/json')+'; charset=utf-8')
+    res.end(url==='/'?page:JSON.stringify({...state,now:Date.now(),uptime:process.uptime()}))
+  }).listen(port(env),'0.0.0.0',()=>console.log('CyberEgg listening on',port(env)))
+}
+module.exports={platform,port,sample}

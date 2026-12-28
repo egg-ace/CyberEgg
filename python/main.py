@@ -1,171 +1,196 @@
-"""CyberEgg — RSS/Atom watcher. Python 3.11+, no dependencies."""
-import os, re, time, json, sqlite3, html, threading, logging
-from pathlib import Path
+import json
+import os
+import platform
+import re
+import shutil
+import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.request import Request, urlopen
-from urllib.parse import urljoin, urlsplit
-from xml.etree import ElementTree as ET
+from pathlib import Path
 
-START = time.monotonic()
-DATA = Path(os.getenv("DATA_DIR", "data"))
-INTERVAL = max(60, int(os.getenv("INTERVAL_SECONDS", "1200")))
-FEEDS = os.getenv("FEEDS", "https://rss.nodeseek.com/ https://linux.do/latest.rss https://www.v2ex.com/index.xml").split()
-TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
-CHAT = os.getenv("TELEGRAM_CHAT_ID")
-DEALS = re.compile(r"免费|白嫖|补货|重开|恢复注册|开放注册|取消绑卡|免绑卡|不绑卡|限免|赠送|free|restock|reopen|no credit card|back in stock", re.I)
-TECH = re.compile(r"vps|服务器|主机|云电脑|容器|云桌面|域名|docker|token|api|数据库|对象存储|hosting|domain|cloud|server|container|gpu|算力|小鸡", re.I)
-status = {"starts": 0, "feeds": len(FEEDS), "ok": 0, "matches": 0, "last_scan": None}
-logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
+env = os.environ
+boot = time.monotonic()
+starts = None
+previous = None
 
-def request(url, payload=None):
-    if urlsplit(url).scheme != "https":
-        raise ValueError("HTTPS only")
-    data = json.dumps(payload).encode() if payload else None
-    headers = {"User-Agent": "CyberEgg/1.0", "Accept-Encoding": "identity"}
-    if data:
-        headers["Content-Type"] = "application/json"
-    with urlopen(Request(url, data, headers), timeout=15) as response:
-        body = response.read(4000001)
-        if len(body) > 4000000:
-            raise ValueError("Feed too large")
-        return body
 
-def entries(body, base):
-    if b"<!ENTITY" in body.upper():
-        raise ValueError("Entities disabled")
-    root = ET.fromstring(body)
-    for node in root.iter():
-        node.tag = node.tag.split("}")[-1]
-    if root.tag not in ("rss", "feed", "RDF"):
-        raise ValueError("Not a feed")
-    for item in root.findall(".//item") + root.findall(".//entry"):
-        title = " ".join(html.unescape(item.findtext("title", "")).split())[:300]
-        link = next((n.get("href") or n.text for n in item.findall("link")
-                     if n.get("rel", "alternate") == "alternate"), None)
-        if not link or not (DEALS.search(title) and TECH.search(title)):
-            continue
-        url = urljoin(base, link.strip()).split("#")[0]
-        if urlsplit(url).scheme in ("http", "https") and len(url) <= 1800:
-            yield url, title
+def read(path):
+    try:
+        return Path(path).read_text(errors='replace').strip()
+    except OSError:
+        return ''
 
-def init(db):
-    with db:
-        db.execute("CREATE TABLE IF NOT EXISTS posts(url TEXT PRIMARY KEY,title TEXT, sent INTEGER)")
-        db.execute("CREATE TABLE IF NOT EXISTS counter(n INTEGER)")
-        if not db.execute("UPDATE counter SET n=n+1").rowcount:
-            db.execute("INSERT INTO counter VALUES(1)")
-        status["starts"] = db.execute("SELECT n FROM counter").fetchone()[0]
 
-        status.update(recent=latest(db), matches=db.execute("SELECT count(*) FROM posts").fetchone()[0])
+def detect(e):
+    if e.get('PLATFORM'):
+        return e['PLATFORM']
+    names = dict(KATABUMP='KataBump', DEPLOYVERA='DeployVera', RAILWAY='Railway',
+                 RENDER='Render', FLY='Fly.io', K_SERVICE='Cloud Run', DYNO='Heroku')
+    for key, name in names.items():
+        if any(k == key or k.startswith(key + '_') for k in e):
+            return name
+    return 'Pterodactyl 容器' if e.get('P_SERVER_UUID') or e.get('P_SERVER_LOCATION') else '未知平台'
 
-def scan(db):
-    ok = 0
-    sources = []
-    for feed in FEEDS:
-        try:
-            found = list(entries(request(feed), feed))
-            for url, title in found:
-                with db:
-                    added = db.execute("INSERT OR IGNORE INTO posts VALUES(?,?,?)",
-                                       (url, title, int(not (TOKEN and CHAT)))).rowcount
-                if added:
-                    logging.info("%s %s", title, url)
-            ok += 1
-            sources.append((urlsplit(feed).hostname or "RSS", True, f"成功 · 匹配 {len(found)} 条"))
-        except Exception as exc:
-            error = f"HTTP {exc.code}" if hasattr(exc, "code") else type(exc).__name__
-            sources.append((urlsplit(feed).hostname or "RSS", False, "失败 · "+error))
-            logging.warning("Feed %s: %s", urlsplit(feed).hostname, type(exc).__name__)
-    now = time.time()
-    status.update(sources=sources, recent=latest(db),
-                  beijing=time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(now+28800)),
-                  ok=ok, matches=db.execute("SELECT count(*) FROM posts").fetchone()[0],
-                  last_scan=time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(now)))
-    if TOKEN and CHAT:
-        for url, title in db.execute("SELECT url,title FROM posts WHERE sent=0 ORDER BY rowid LIMIT 10").fetchall():
-            try:
-                result = request("https://api.telegram.org/bot"+TOKEN+"/sendMessage",
-                                 {"chat_id": CHAT, "text": title+"\n"+url, "disable_web_page_preview": True})
-                if not json.loads(result)["ok"]:
-                    break
-                with db:
-                    db.execute("UPDATE posts SET sent=1 WHERE url=?", (url,))
-                time.sleep(1)
-            except Exception as exc:
-                logging.warning("Telegram retry next scan: %s", type(exc).__name__)
-                break
 
-def worker():
-    with sqlite3.connect(DATA/"watch.db") as db:
-        init(db)
-        while True:
-            scan(db)
-            time.sleep(INTERVAL)
+def port(e):
+    return int(e.get('PORT') or e.get('SERVER_PORT') or 8080)
 
-def duration(seconds):
-    days, rest = divmod(seconds, 86400)
-    hours, rest = divmod(rest, 3600)
-    minutes, seconds = divmod(rest, 60)
-    return (f"{days}天 " if days else "") + f"{hours:02}时 {minutes:02}分 {seconds:02}秒"
 
-def latest(db):
-    rows = db.execute("SELECT url,title FROM posts ORDER BY rowid DESC LIMIT 30")
-    return [(u,t) for u,t in rows if re.match(r"^https?://", u, re.I)]
+def count():
+    path = Path(env.get('DATA_DIR') or 'data') / 'probe.starts'
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        n = int(read(path) or 0) + 1
+        path.write_text(str(n))
+        return n
+    except (ValueError, OSError):
+        return None
 
-def panel(info):
-    esc = html.escape
-    sources = ""
-    for name, passed, result in info.get("sources", []):
-        color = "green" if passed else "red"
-        sources += f'<li><b>{esc(name)}</b><span class="{color}">{esc(result)}</span></li>'
-    links = "".join(f'<li><a href="{esc(url)}" target="_blank" rel="noopener noreferrer">{esc(title)} ↗</a></li>'
-                    for url,title in info.get("recent", []))
-    return f"""<!doctype html><html lang="zh-CN"><meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="referrer" content="no-referrer"><title>CyberEgg · 资源巡检</title>
+
+def cg(name):
+    return read('/sys/fs/cgroup/' + name)
+
+
+def cpu():
+    cores = os.cpu_count() or 1
+    try:
+        cores = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):
+        pass
+    limits = cg('cpu.max').split() or [cg('cpu/cpu.cfs_quota_us'), cg('cpu/cpu.cfs_period_us')]
+    if len(limits) == 2 and all(x.isdigit() and int(x) for x in limits):
+        cores = min(cores, int(limits[0]) / int(limits[1]))
+    use = re.search(r'usage_usec (\d+)', cg('cpu.stat'))
+    old = cg('cpuacct/cpuacct.usage')
+    if use or old:
+        return (int(use[1])/1e6 if use else int(old)/1e9), time.monotonic()*cores, cores, '容器'
+    fields = read('/proc/stat').split('\n')[0].split()[1:9]
+    if len(fields) < 4:
+        return 0, 0, cores, '不可用'
+    total = sum(map(int, fields))
+    return total-sum(map(int, fields[3:5])), total, os.cpu_count() or 1, '系统'
+
+
+def memory():
+    limit = cg('memory.max') or cg('memory/memory.limit_in_bytes')
+    used = cg('memory.current') or cg('memory/memory.usage_in_bytes')
+    data = dict(re.findall(r'(\w+):\s+(\d+)', read('/proc/meminfo')))
+    total = int(data.get('MemTotal', 0))*1024
+    if limit.isdigit() and 0 < int(limit) <= (total or 2**60) and used.isdigit():
+        return int(used), int(limit), '容器（含缓存）'
+    if total and 'MemAvailable' in data:
+        return total-int(data['MemAvailable'])*1024, total, '系统'
+    return None, None, '不可用'
+
+
+def network():
+    rows = [line.split(':', 1) for line in read('/proc/net/dev').splitlines()[2:] if ':' in line]
+    data = [v.split() for k, v in rows if k.strip() != 'lo' and len(v.split()) >= 9]
+    return [sum(int(r[i]) for r in data) for i in (0, 8)] if data else [None, None]
+
+
+def sample():
+    global previous
+    u, t, cores, scope = cpu()
+    used, maximum, mem = memory()
+    try:
+        size, busy, _ = shutil.disk_usage('.')
+    except OSError:
+        size = busy = None
+    net = network()
+    now = time.monotonic()
+    value = None
+    rates = [None, None]
+    if previous:
+        a, b, old, last = previous
+        if t > b and u >= a:
+            value = min(100, (u-a)*100/(t-b))
+        if now > last:
+            rates = [round((x-y)/(now-last)) if None not in (x, y) and x >= y else None
+                     for x, y in zip(net, old)]
+    previous = u, t, net, now
+    metrics = [[value, None], [used, maximum], [busy, size]]
+    warnings = [k+'偏高' for k, (v, m) in zip(['CPU ', '内存', '磁盘'], metrics)
+                if v is not None and v >= (m or 100)*.9]
+    model = re.search(r'model name\s*:\s*(.+)', read('/proc/cpuinfo'))
+    return dict(platform=detect(env), starts=starts, metrics=metrics, network=net+rates,
+                system=f'{platform.system()} {platform.release()} / {platform.machine()}',
+                runtime='Python '+platform.python_version(), cores=round(cores, 3),
+                model=model[1] if model else platform.machine(), cpuScope=scope,
+                scope=f'CPU 按{scope}统计，内存按{mem}统计',
+                status=' · '.join(warnings) or ('采样中' if value is None else '运行正常'))
+
+
+PAGE = """<!doctype html><html lang=zh-CN><meta charset=utf-8><meta name=viewport content="width=device-width,initial-scale=1"><title>CyberEgg · 单机探针</title>
 <style>
-*{{box-sizing:border-box}}body{{background:#10131a;color:#f5f6fa;font:16px/1.6 system-ui;margin:0}}
-main{{margin:auto;max-width:820px;padding:28px 18px}}h1{{color:#ffa554;font-size:28px;margin:0}}
-p,small{{color:#bbc4d3}}p{{font-size:14px;margin:6px 0 22px}}h2{{font-size:18px;margin:26px 0 10px}}
-section{{display:grid;grid-template-columns:repeat(3,1fr);gap:10px}}
-article,ul,header{{background:#1c222e;border:1px solid #303847;border-radius:14px}}
-article,header{{padding:14px}}header{{margin-bottom:10px}}strong{{font-size:22px;display:block}}
-ul{{list-style:none;margin:0;padding:0 15px}}li{{padding:13px 0;overflow-wrap:anywhere;display:flex;justify-content:space-between;gap:10px}}
-li+li{{border-top:1px solid #323a49}}span{{text-align:right}}.green{{color:#75dfb6}}.red{{color:#ff9990}}
-a{{color:#f3f5fc;text-decoration:none;display:block;width:100%}}a:hover,a:focus{{color:#ffae62;text-decoration:underline}}
-@media(max-width:420px){{article{{padding:10px}}small{{font-size:12px}}}}
-</style><main><h1>CyberEgg · 资源巡检</h1>
-<p>最近巡检 · 北京时间 {info.get('beijing','等待首次巡检')}</p>
-<header><small>本次运行时长</small><strong>{duration(info['uptime_seconds'])}</strong></header>
-<section><article><small>累计启动</small><strong>{info['starts']}</strong></article>
-<article><small>成功源数</small><strong>{info['ok']}/{info['feeds']}</strong></article>
-<article><small>累计匹配</small><strong>{info['matches']}</strong></article></section>
-<h2>订阅源状态</h2><ul>{sources or '<li>正在巡检…</li>'}</ul>
-<h2>最近收录 · {len(info.get('recent', []))} 条</h2><ul>{links or '<li>暂无匹配资源</li>'}</ul>
-<p>最多显示 30 条 · 刷新查看最新状态</p></main></html>""".encode()
+*{box-sizing:border-box}body{margin:0;background:#0b1016;color:#eef2f6;font:15px system-ui;font-variant-numeric:tabular-nums}main{max-width:1060px;margin:auto;padding:4vw 5%}header,section,footer{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}header{padding-bottom:24px;border-bottom:1px solid #27303b}strong{font-size:23px;letter-spacing:-1px}i{display:inline-block;background:#ff914d;width:19px;height:24px;border-radius:60% 60% 50% 50% / 70% 70% 40% 40%;vertical-align:-3px;margin-right:9px}small,footer,time,p{font-size:13px;color:#9caabd}h1{margin:6px 0;font-size:32px}section{margin:28px 0}article{border:1px solid #26323e;background:#131c26;padding:20px;border-radius:17px;min-width:0}#cards{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}b{display:block;font-size:30px;margin:10px 0}svg{width:100%;height:64px;margin-top:16px;background:repeating-linear-gradient(#293441 0 1px,transparent 1px 21px)}#status{color:#58deb0}footer{margin:20px 0}p{line-height:1.8;margin:6px 0;overflow-wrap:anywhere}#upt{font-size:21px}#net{margin:14px 0}#net b{font-size:20px} @media(max-width:680px){#cards{grid-template-columns:1fr}article{padding:16px}#cards svg{float:right;width:34%;margin-top:8px}b{font-size:24px}h1{font-size:26px}}
+</style><main><header><strong><i></i>CyberEgg</strong><time id="clock"></time></header>
+<section><div><small id="status">正在连接</small><h1 id="platform">单机探针</h1><small id="sys"></small></div><div><small>探针运行时间</small><div id="upt">—</div></div></section>
+<div id="cards"></div><article id="net"></article><article><small>系统信息</small><p id="info"></p><p id="scope"></p></article><footer><span id="last"></span>每 5 秒采样 · 最近 5 分钟</footer></main>
+<script>
+const $=id=>document.getElementById(id),hist={},fmt=n=>n==null?'—':n<1024?n+' B':n<1048576?(n/1024).toFixed(1)+' KiB':n<1073741824?(n/1048576).toFixed(1)+' MiB':(n/1073741824).toFixed(2)+' GiB'
+function draw(id,title,value,detail,color,n,scale=100){
+ const h=hist[id]??=[];h.push(n);if(h.length>60)h.shift()
+ const top=scale||Math.max(1,...h),path=h.map((v,i)=>v==null?'':((i&&h[i-1]!=null)?'L':'M')+(60-h.length+i)*5+','+(62-60*Math.min(1,v/top))).join(' ')
+ return '<svg viewBox="0 0 300 64" preserveAspectRatio="none"><path fill="none" stroke="'+color+'" stroke-width="2.5" vector-effect="non-scaling-stroke" d="'+path+'"/></svg><small>'+title+'</small><b>'+value+'</b><small>'+detail+'</small>'
+}
+let start,offset=0
+function tick(){
+ $('clock').textContent='北京时间 '+new Date(Date.now()+offset).toLocaleString('zh-CN',{timeZone:'Asia/Shanghai',hour12:false})
+ if(start){let s=Math.floor((performance.now()-start)/1000);$('upt').textContent=Math.floor(s/86400)+' 天 '+[s/3600,s/60%60,s%60].map((x,i)=>String(Math.floor(i?x:x%24)).padStart(2,'0')).join(':')}
+}
+async function refresh(){
+ try{
+ const r=await fetch('/health',{cache:'no-store',signal:AbortSignal.timeout(4500)})
+ if(!r.ok)throw Error()
+ const d=await r.json();offset=d.now-Date.now();start=performance.now()-1000*d.uptime;tick()
+ $('platform').textContent=d.platform;$('sys').textContent=d.system
+ $('info').textContent=d.model+' · '+d.cores+' 核 · '+d.runtime+' · 启动 '+(d.starts||'—')+' 次'
+ $('scope').textContent=d.scope+'。磁盘为工作目录所在文件系统，网络为当前网络命名空间（可能含宿主机数据）。'
+ $('cards').innerHTML=['CPU','内存','磁盘'].map((k,i)=>{
+ let [v,t]=d.metrics[i],n=i?(t?v/t*100:null):v
+ return '<article>'+draw(k,k,n==null?'—':n.toFixed(1)+'%',i?fmt(v)+' / '+fmt(t):d.cores+' 核 · '+d.cpuScope,['#ff934d','#51d7b0','#8eabff'][i],n)+'</article>'
+ }).join('')
+ let [rx,tx,down,up]=d.network
+ $('net').innerHTML=draw('net','网络 · 收发合计趋势','↓ '+fmt(down)+'/s　↑ '+fmt(up)+'/s','累计接收 '+fmt(rx)+'　累计发送 '+fmt(tx),'#55c5ee',down==null?null:down+up,0)
+ $('status').textContent='● '+d.status;$('status').style.color=d.status==='运行正常'?'#58deb0':'#ffc16a'
+ $('last').textContent='已更新 · '+$('clock').textContent.slice(-8)
+ }catch{start=null;$('status').textContent='● 连接中断 · 数据已暂停';$('status').style.color='#ff816d'}
+}
+tick();setInterval(tick,1000);refresh();setInterval(refresh,5000)
+</script></html>
+"""
+
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        info = dict(status, uptime_seconds=int(time.monotonic()-START))
-        if self.path == "/health":
-            body = json.dumps({k: info[k] for k in ("starts","feeds","ok","matches","last_scan","uptime_seconds")}).encode()
-            mime = "application/json"
-        elif self.path == "/":
-            body = panel(info)
-            mime = "text/html"
-        else:
+        path = self.path.split('?')[0]
+        if path not in ('/', '/health'):
             return self.send_error(404)
+        html = path == '/'
+        body = (PAGE if html else json.dumps(dict(state, now=int(time.time()*1000),
+                                                  uptime=time.monotonic()-boot))).encode()
         self.send_response(200)
-        self.send_header("Cache-Control", "no-store")
-        self.send_header("Content-Type", mime+"; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        self.send_header('Content-Type', ('text/html' if html else 'application/json')+'; charset=utf-8')
+        self.send_header('Cache-Control', 'no-store')
+        self.send_header('Content-Length', str(len(body)))
         self.end_headers()
         self.wfile.write(body)
 
-if __name__ == "__main__":
-    if not FEEDS or bool(TOKEN) != bool(CHAT):
-        raise SystemExit("Set FEEDS and supply both Telegram settings or neither")
-    DATA.mkdir(parents=True, exist_ok=True)
-    server = ThreadingHTTPServer(("0.0.0.0", int(os.getenv("PORT", "8080"))), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    worker()
+    def log_message(self, *args):
+        pass
+
+
+if __name__ == '__main__':
+    starts = count()
+    state = sample()
+    web = env.get('WEB_ENABLED') not in ('0', 'false')
+    if web:
+        server = ThreadingHTTPServer(('0.0.0.0', port(env)), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        print('CyberEgg listening on', port(env), flush=True)
+    while True:
+        time.sleep(5)
+        state = sample()
+        if not web:
+            print(json.dumps(state, ensure_ascii=False), flush=True)

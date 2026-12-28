@@ -1,10 +1,11 @@
-# CyberEgg · Node.js
-使用 Node.js 24+，无 npm 依赖。只复制 main.js 也能运行，使用默认 CommonJS 环境。平台若强制 ES 模块，请改名 main.cjs 并运行 node main.cjs。
+# CyberEgg · Node.js 单机探针
 
-- 在部署平台把工作目录和构建上下文设为 node，运行 node main.js 或 npm start。也可以在本目录执行 docker build -t cyberegg-node .
-- 默认监听 0.0.0.0，读取 PORT，缺省 8080。首页显示北京时间、进程运行时长、启动数、各源结果和最近 30 条公开链接。/health 返回 UTC 时间与汇总数据。无认证，勿使用私有订阅。
-- 没有入站端口的后台任务设置 WEB_ENABLED=false。定时任务可用 RUN_ONCE=1 执行一轮即退出。需要出站 HTTPS。
-- 默认巡检 NodeSeek、Linux.do、V2EX。FEEDS 用空格分隔的公开 HTTPS 地址覆盖。支持常见 RSS 和 Atom 标题、链接。INTERVAL_SECONDS 默认 1200，每轮结束后等待 60 到 86400 秒。平台休眠时巡检会中断。
-- DATA_DIR 默认 data，Docker 内 /data。持久卷需允许 node 用户写入。与 Python 版 watch.db 兼容，先备份并停止旧实例，勿共用同一数据库同时运行。
-- 可选 TELEGRAM_BOT_TOKEN 和 TELEGRAM_CHAT_ID 需同时配置，先向机器人发送 /start。使用平台密钥设置，勿提交令牌。每轮最多推送 10 条，失败重试，不补发启用前的记录。
-- 在本目录用 npm test 运行离线测试。
+使用 Node.js 24+，执行 `node main.js`。CommonJS 环境，无需 npm install。测试命令为 `npm test`。
+
+仅用标准库，无需数据库或主控。建议 Linux。单文件上传时保留入口文件名并重启，Docker 构建上下文选当前目录。旧版订阅及通知配置不再使用，旧数据库不会被删除。
+
+- 访问 http://localhost:8080/ 或平台分配的地址。端口按 PORT、SERVER_PORT、8080 顺序选择。监听所有网卡，面板和 /health JSON 均无鉴权。建议限制访问或在反向代理启用认证。
+- PLATFORM 可指定显示名。自动识别依赖环境变量，通用面板无法可靠判断服务商。没有入站端口时设 WEB_ENABLED=false，指标输出到日志。
+- DATA_DIR 默认 data，镜像内 /data。可写时记录启动次数，需持久卷才能跨重建保留。趋势只保留浏览器本次打开的最近 60 个样本。
+- 每 5 秒采样，CPU、内存或磁盘达到 90% 会提示。首次采样暂无速率。页面离线只表示浏览器无法访问探针。进程停止或平台休眠时不会采集。
+- 优先读取常见 Linux cgroup 路径中的 CPU 限额、用量与内存上限。没有可用限额时可能展示系统信息。磁盘为工作目录文件系统，网速按非回环网卡合计，累计值来自系统计数器。不能据此推断套餐剩余流量或磁盘配额。
