@@ -1,0 +1,38 @@
+name: Sync deployment branches
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: deployment-branches
+  cancel-in-progress: false
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          ref: main
+      - name: Publish language branches
+        shell: bash
+        run: |
+          set -euo pipefail
+          source_sha=$(git rev-parse HEAD)
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          for lang in python node; do
+            git fetch origin "$lang"
+            git checkout -B "$lang" FETCH_HEAD
+            git rm -r --ignore-unmatch .
+            git archive "$source_sha:$lang" | tar -x
+            git show "$source_sha:LICENSE" > LICENSE
+            sed -i 's|../README.md|https://github.com/egg-ace/CyberEgg/blob/main/README.md|g' README.md
+            git add -A
+            if ! git diff --cached --quiet; then
+              git commit -m "Sync $lang deployment from $source_sha"
+              git push origin "HEAD:refs/heads/$lang"
+            fi
+          done
